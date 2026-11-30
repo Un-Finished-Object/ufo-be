@@ -4,6 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -16,6 +19,11 @@ import org.yaml.snakeyaml.Yaml;
 
 @DisplayName("배포 준비 상태와 이전 버전 복구 테스트")
 class DeploymentReadinessTest {
+
+    private static final String FIRST_TAG = "a".repeat(40);
+    private static final String SECOND_TAG = "b".repeat(40);
+    private static final String ORIGINAL_ID = "1".repeat(64);
+    private static final String FIRST_ID = "2".repeat(64);
 
     @TempDir
     private Path directory;
@@ -62,7 +70,7 @@ class DeploymentReadinessTest {
         assertThat(result.attempts()).isEqualTo(40);
         assertThat(result.output()).contains("ROLLBACK_SUCCEEDED");
         assertThat(result.artifact("result")).isEqualTo("ROLLBACK_SUCCEEDED");
-        assertThat(result.commands()).doesNotContain("image prune");
+        assertThat(result.commands()).doesNotContain("image ls", "container rm");
     }
 
     @ParameterizedTest
@@ -210,14 +218,104 @@ class DeploymentReadinessTest {
     }
 
     @Test
-    @DisplayName("배포 성공 후 이미지 정리 실패는 정상 서버를 롤백하지 않는다")
-    void doesNotRollBackHealthyServerWhenPruneFails() throws Exception {
-        var result = runDeployment(Map.of("FAILURE", "prune"));
+    @DisplayName("연속 배포 성공 후 현재와 직전 정상 버전 및 최근 기록 10건을 보관한다")
+    void retainsOnlyCurrentAndPreviousRuntimeAcrossSuccessfulDeployments() throws Exception {
+        Path oldest = seedDeploymentRecords();
+        String unrelated = "ufo-backend-rollback-" + oldest.getFileName();
+        Files.writeString(directory.resolve("archived/unrelated-id"), unrelated);
+        var first = runDeployment(Map.of("OLD_ID", ORIGINAL_ID, "NEW_ID", FIRST_ID));
 
-        assertThat(result.exitCode()).as(result.output()).isZero();
-        assertThat(result.replacementState()).isEqualTo("running");
-        assertThat(result.previousState()).isEqualTo("stopped");
-        assertThat(result.output()).contains("DEPLOY_SUCCEEDED").doesNotContain("ROLLBACK_SUCCEEDED");
+        assertThat(first.exitCode()).as(first.output()).isZero();
+        assertThat(first.output()).doesNotContain("CLEANUP_FAILED");
+        assertThat(directory.resolve("archived").resolve(ORIGINAL_ID)).exists();
+        assertThat(oldest).doesNotExist();
+
+        var second = deployAfter(first, Map.of());
+
+        assertThat(second.exitCode()).as(second.output()).isZero();
+        assertThat(second.output()).contains("DEPLOY_SUCCEEDED").doesNotContain("CLEANUP_FAILED");
+        assertThat(second.replacementState()).isEqualTo("running");
+        assertThat(second.previousState()).isEqualTo("stopped");
+        assertThat(second.artifact("previous-container-id")).isEqualTo(FIRST_ID);
+        assertThat(second.artifact("previous-container.json")).contains(FIRST_ID, "OLD_SECRET=previous-value");
+        assertThat(directory.resolve("archived").resolve(FIRST_ID)).exists();
+        assertThat(directory.resolve("archived").resolve(ORIGINAL_ID)).doesNotExist();
+        assertThat(directory.resolve("archived/unrelated-id")).exists();
+        assertThat(second.commands()).contains("container rm " + ORIGINAL_ID,
+                        "image rm --no-prune test-user/ufo-backend:" + FIRST_TAG,
+                        "image rm --no-prune ufo-backend-rollback:" + FIRST_TAG + "-" + ORIGINAL_ID.substring(0, 12))
+                .doesNotContain("image prune", "volume", "container rm unrelated-id", "image rm --no-prune mysql:",
+                        "image rm --no-prune other/ufo-backend:", "image rm --no-prune test-user/ufo-backend:latest");
+        assertThat(directory.resolve("images").resolve(SECOND_TAG)).exists();
+        assertThat(directory.resolve("images").resolve(SECOND_TAG + "-" + FIRST_ID.substring(0, 12))).exists();
+        assertThat(directory.resolve(".deploy/deploy.lock")).exists();
+        assertThat(directory.resolve(".deploy/manual")).exists();
+        try (var paths = Files.list(directory.resolve(".deploy"))) {
+            assertThat(paths.filter(Files::isDirectory).filter(path -> !path.endsWith("manual")).toList())
+                    .hasSize(10)
+                    .contains(first.record(), second.record());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cleanup-container", "cleanup-image"})
+    @DisplayName("정리 실패 후에도 새 서버를 유지하고 다음 교체 실패 시 같은 서버로 복구한다")
+    void keepsRollbackRuntimeWhenCleanupFails(String failure) throws Exception {
+        Path oldest = seedDeploymentRecords();
+        String oldestContainer = "3".repeat(64);
+        Files.writeString(oldest.resolve("previous-container-id"), oldestContainer + "\n");
+        Files.writeString(directory.resolve("archived").resolve(oldestContainer),
+                "ufo-backend-rollback-" + oldest.getFileName());
+        var first = runDeployment(Map.of("FAILURE", failure, "OLD_ID", ORIGINAL_ID, "NEW_ID", FIRST_ID));
+
+        assertThat(first.exitCode()).as(first.output()).isZero();
+        assertThat(first.replacementState()).isEqualTo("running");
+        assertThat(first.previousState()).isEqualTo("stopped");
+        assertThat(first.artifact("result")).isEqualTo("DEPLOY_SUCCEEDED");
+        assertThat(first.output()).contains("DEPLOY_SUCCEEDED", "CLEANUP_FAILED")
+                .doesNotContain("ROLLBACK_SUCCEEDED", "PRIVATE_CLEANUP_ERROR");
+        assertThat(first.artifact("cleanup.log")).contains("PRIVATE_CLEANUP_ERROR");
+        assertThat(oldest).exists();
+
+        var second = deployAfter(first, Map.of("FAILURE", "create-partial"));
+
+        assertThat(second.exitCode()).isNotZero();
+        assertThat(second.artifact("result")).isEqualTo("ROLLBACK_SUCCEEDED");
+        assertThat(second.commands()).contains("start " + FIRST_ID)
+                .doesNotContain("image ls", "image rm", "container rm");
+        assertThat(second.artifact("previous-container.json")).contains(FIRST_ID, "OLD_SECRET=previous-value");
+        assertThat(second.previousState()).isEqualTo("running");
+        assertThat(second.previousName()).isEqualTo("ufo-backend");
+        assertThat(second.previousRestartPolicy()).isEqualTo(first.replacementRestartPolicy());
+        assertThat(second.replacementState()).isEqualTo("missing");
+        assertThat(directory.resolve("archived").resolve(ORIGINAL_ID)).exists();
+        assertThat(directory.resolve("images").resolve(FIRST_TAG)).exists();
+        assertThat(oldest).exists();
+    }
+
+    private Path seedDeploymentRecords() throws Exception {
+        Path records = Files.createDirectories(directory.resolve(".deploy"));
+        Files.createDirectories(records.resolve("manual"));
+        Files.createDirectories(directory.resolve("archived"));
+        Path images = Files.createDirectories(directory.resolve("images"));
+        Files.writeString(images.resolve("c".repeat(40)), "test-user/ufo-backend " + "c".repeat(40));
+        Files.writeString(images.resolve("latest"), "test-user/ufo-backend latest");
+        Files.writeString(images.resolve("mysql"), "mysql 8.4");
+        Files.writeString(images.resolve("other"), "other/ufo-backend " + "c".repeat(40));
+        for (int i = 1; i <= 11; i++) {
+            Path record = Files.createDirectory(records.resolve("%040x.%08d".formatted(i, i)));
+            Files.writeString(record.resolve("result"), "PULL_FAILED\n");
+            Files.setLastModifiedTime(record, FileTime.from(Instant.ofEpochSecond(i)));
+        }
+        return records.resolve("%040x.%08d".formatted(1, 1));
+    }
+
+    private Result deployAfter(Result first, Map<String, String> options) throws Exception {
+        var environment = new HashMap<>(options);
+        environment.put("TAG", SECOND_TAG);
+        environment.put("OLD_ID", FIRST_ID);
+        environment.put("OLD_RESTART", first.replacementRestartPolicy());
+        return runDeployment(environment);
     }
 
     private void assertRestored(Result result) {
@@ -229,6 +327,8 @@ class DeploymentReadinessTest {
     }
 
     private Result runDeployment(Map<String, String> options) throws Exception {
+        Files.createDirectories(directory.resolve("archived"));
+        Files.createDirectories(directory.resolve("images"));
         Files.writeString(directory.resolve("docker-compose.yml"), "services: {}\n");
         Files.writeString(directory.resolve(".env"), "IMAGE_TAG=test\n");
         Files.writeString(directory.resolve("attempts"), "0");
@@ -248,7 +348,7 @@ class DeploymentReadinessTest {
                 .directory(directory.toFile()).redirectErrorStream(true);
         var environment = builder.environment();
         environment.put("DOCKER_USERNAME", "test-user");
-        environment.put("IMAGE_TAG", "test-sha");
+        environment.put("IMAGE_TAG", options.getOrDefault("TAG", FIRST_TAG));
         environment.put("UFO_TEST_DIR", directory.toAbsolutePath().toString().replace('\\', '/'));
         environment.put("UFO_TEST_STATUS", "200");
         environment.put("UFO_TEST_BINDING", "127.0.0.1:8081");
@@ -297,14 +397,42 @@ class DeploymentReadinessTest {
                 docker() {
                   printf '%s\\n' "$*" >> "$UFO_TEST_DIR/commands"
                   local target="${!#}" id=''
+                  local old_id="${UFO_TEST_OLD_ID:-old-id}" new_id="${UFO_TEST_NEW_ID:-new-id}" path
                   case "$*" in
                     info) return 0 ;;
+                    'container ls '*rollback-*)
+                      : >&9 || return 1
+                      for path in "$UFO_TEST_DIR"/archived/*; do
+                        [ -f "$path" ] && printf '%s %s\\n' "${path##*/}" "$(< "$path")"
+                      done
+                      return 0 ;;
                     'container ls '*)
-                      if [ "$(< "$UFO_TEST_DIR/old-state")" != missing ]; then printf 'old-id'; fi
+                      if [ "$(< "$UFO_TEST_DIR/old-state")" != missing ]; then printf '%s' "$old_id"; fi
+                      return 0 ;;
+                    'container rm '*)
+                      if [ "$UFO_TEST_FAILURE" = cleanup-container ]; then
+                        printf 'PRIVATE_CLEANUP_ERROR\\n' >&2
+                        return 1
+                      fi
+                      rm -- "$UFO_TEST_DIR/archived/$target"
+                      return ;;
+                    'image ls '*)
+                      : >&9 || return 1
+                      for path in "$UFO_TEST_DIR"/images/*; do
+                        [ -f "$path" ] && printf '%s\\n' "$(< "$path")"
+                      done
                       return 0 ;;
                     'image inspect '*) printf 'sha256:new-image'; return 0 ;;
-                    'image tag '*) return 0 ;;
-                    'image prune '*) [ "$UFO_TEST_FAILURE" != prune ]; return ;;
+                    'image tag '*)
+                      printf '%s %s' "${target%:*}" "${target##*:}" > "$UFO_TEST_DIR/images/${target##*:}"
+                      return ;;
+                    'image rm '*)
+                      if [ "$UFO_TEST_FAILURE" = cleanup-image ]; then
+                        printf 'PRIVATE_CLEANUP_ERROR\\n' >&2
+                        return 1
+                      fi
+                      rm -- "$UFO_TEST_DIR/images/${target##*:}"
+                      return ;;
                     'logs '*new-id)
                       [ "$(< "$UFO_TEST_DIR/new-state")" != missing ] || return 1
                       if [ "$UFO_TEST_FAILURE" = logs ]; then
@@ -317,7 +445,10 @@ class DeploymentReadinessTest {
                       printf 'test-user/ufo-backend:test-sha\\nmysql:8.4'
                       return 0 ;;
                     *'config --quiet') [ "$UFO_TEST_FAILURE" != config ]; return ;;
-                    *'pull backend-server') [ "$UFO_TEST_FAILURE" != pull ]; return ;;
+                    *'pull backend-server')
+                      [ "$UFO_TEST_FAILURE" != pull ] || return 1
+                      printf '%s %s' "$DOCKER_USERNAME/ufo-backend" "$IMAGE_TAG" > "$UFO_TEST_DIR/images/$IMAGE_TAG"
+                      return ;;
                     *'up -d backend-server')
                       printf missing > "$UFO_TEST_DIR/old-state"
                       printf running > "$UFO_TEST_DIR/new-state"
@@ -330,12 +461,12 @@ class DeploymentReadinessTest {
                       printf no > "$UFO_TEST_DIR/new-restart"
                       if [ "$UFO_TEST_FAILURE" = create-partial ]; then return 1; fi
                       if [ "$UFO_TEST_FAILURE" = signal ]; then kill -TERM "$$"; return 1; fi
-                      printf 'new-id'
+                      printf '%s' "$new_id"
                       return 0 ;;
                     'inspect '*)
                       case "$target" in
-                        old-id) id=old ;;
-                        new-id) id=new ;;
+                        "$old_id") id=old ;;
+                        "$new_id") id=new ;;
                         ufo-backend)
                           if [ "$(< "$UFO_TEST_DIR/new-state")" != missing ]; then id=new
                           elif [ "$(< "$UFO_TEST_DIR/old-state")" != missing ] &&
@@ -345,7 +476,8 @@ class DeploymentReadinessTest {
                       esac
                       [ "$(< "$UFO_TEST_DIR/$id-state")" != missing ] || return 1
                       case "$*" in
-                        *'{{.Id}}'*) printf '%s-id' "$id" ;;
+                        *'{{.Id}}'*)
+                          if [ "$id" = old ]; then printf '%s' "$old_id"; else printf '%s' "$new_id"; fi ;;
                         *'{{.Image}}'*) printf 'sha256:%s-image' "$id" ;;
                         *'{{.Name}}'*) printf '/%s' "$(< "$UFO_TEST_DIR/old-name")" ;;
                         *'{{.State.Running}}'*)
@@ -365,39 +497,41 @@ class DeploymentReadinessTest {
                           ;;
                         *)
                           [ "$UFO_TEST_FAILURE" != snapshot ] || return 1
-                          printf '[{"Id":"old-id","Image":"sha256:old-image",'
+                          printf '[{"Id":"%s","Image":"sha256:old-image",' "$old_id"
                           printf '"Config":{"Env":["OLD_SECRET=previous-value"]}}]'
                           ;;
                       esac
                       return 0 ;;
                     'update --restart='*)
                       local policy="${2#--restart=}"
-                      if [ "$target" = old-id ]; then id=old; else id=new; fi
+                      if [ "$target" = "$old_id" ]; then id=old; else id=new; fi
                       printf '%s' "$policy" > "$UFO_TEST_DIR/$id-restart"
                       if [ "$id" = new ] && [ "$UFO_TEST_FAILURE" = restart-policy ]; then return 1; fi
                       if [ "$id" = old ] && [ "$policy" = no ] &&
                          [ "$UFO_TEST_FAILURE" = disable-restart ]; then return 1; fi
                       return 0 ;;
                     'port '*)
-                      if [ "$2" = old-id ]; then
+                      if [ "$2" = "$old_id" ]; then
                         if [ "$UFO_TEST_FAILURE" = old-binding ]; then printf '0.0.0.0:8081'
                         else printf '127.0.0.1:8081'; fi
                       elif [ "$UFO_TEST_BINDING" = port-error ]; then return 1
                       else printf '%s' "$UFO_TEST_BINDING"; fi
                       return 0 ;;
-                    'stop old-id')
+                    "stop $old_id")
                       printf stopped > "$UFO_TEST_DIR/old-state"
                       [ "$UFO_TEST_FAILURE" != stop ]; return ;;
-                    'rename old-id '*)
+                    "rename $old_id "*)
                       [ "$UFO_TEST_FAILURE" != rename ] || return 1
                       printf '%s' "$target" > "$UFO_TEST_DIR/old-name"
+                      if [ "$target" = ufo-backend ]; then rm -f -- "$UFO_TEST_DIR/archived/$old_id"
+                      else printf '%s' "$target" > "$UFO_TEST_DIR/archived/$old_id"; fi
                       return 0 ;;
-                    'start old-id')
+                    "start $old_id")
                       [ "$UFO_TEST_FAILURE" != rollback-start ] || return 1
                       printf running > "$UFO_TEST_DIR/old-state"
                       printf true > "$UFO_TEST_DIR/rolled-back"
                       return 0 ;;
-                    'rm -f new-id')
+                    "rm -f $new_id")
                       [ "$UFO_TEST_FAILURE" != remove ] || return 1
                       printf missing > "$UFO_TEST_DIR/new-state"
                       return 0 ;;
@@ -438,11 +572,14 @@ class DeploymentReadinessTest {
                           String replacementRestartPolicy, Path directory) {
 
         String artifact(String name) throws Exception {
-            try (var paths = Files.walk(directory.resolve(".deploy"))) {
-                Path artifact = paths.filter(path -> path.getFileName().toString().equals(name))
-                        .findFirst().orElseThrow();
-                return Files.readString(artifact).strip();
-            }
+            return Files.readString(record().resolve(name)).strip();
+        }
+
+        Path record() {
+            return output.lines()
+                    .filter(line -> line.contains(" record=.deploy/"))
+                    .map(line -> directory.resolve(line.substring(line.lastIndexOf(" record=") + " record=".length())))
+                    .findFirst().orElseThrow();
         }
     }
 }

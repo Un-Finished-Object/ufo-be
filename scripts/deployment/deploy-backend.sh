@@ -8,7 +8,12 @@ cd /home/ubuntu/ufo-backend
 COMPOSE_FILE=./docker-compose.yml
 ENV_FILE=./.env
 BACKEND_NAME=ufo-backend
-EXPECTED_IMAGE="$DOCKER_USERNAME/ufo-backend:$IMAGE_TAG"
+BACKEND_IMAGE_REPO="$DOCKER_USERNAME/ufo-backend"
+ROLLBACK_IMAGE_REPO=ufo-backend-rollback
+EXPECTED_IMAGE="$BACKEND_IMAGE_REPO:$IMAGE_TAG"
+RECORD_LIMIT=10
+COMMIT_TAG_PATTERN='[0-9a-f]{40}'
+RECORD_NAME_PATTERN="$COMMIT_TAG_PATTERN\.[[:alnum:]]{8}"
 
 mkdir -p .deploy
 chmod 700 .deploy
@@ -21,6 +26,7 @@ RECORD=$(mktemp -d ".deploy/${IMAGE_TAG}.XXXXXXXX")
 IMAGE_OVERRIDE="$RECORD/image.yaml"
 OLD_ID=''
 OLD_RESTART_POLICY=''
+ROLLBACK_TAG=''
 REPLACEMENT_STARTED=false
 DEPLOYED=false
 FAILURE_RESULT=PREFLIGHT_FAILED
@@ -82,6 +88,54 @@ restore_previous() {
   wait_ready "$OLD_ID" 40 rollback
 }
 
+cleanup_containers() {
+  local containers id name record_name snapshot recorded_id
+  containers=$(docker container ls --all --no-trunc \
+    --filter "name=^/${BACKEND_NAME}-rollback-" --filter 'label=com.docker.compose.service=backend-server' \
+    --format '{{.ID}} {{.Names}}') || return 1
+  while read -r id name; do
+    if [ -z "$id" ] || [ "$id" = "$NEW_ID" ] || [ "$id" = "$OLD_ID" ]; then continue; fi
+    if [[ ! "$name" =~ ^${BACKEND_NAME}-rollback-($RECORD_NAME_PATTERN)$ ]]; then continue; fi
+    record_name=${BASH_REMATCH[1]}
+    snapshot=".deploy/$record_name/previous-container-id"
+    if [[ -L ".deploy/$record_name" || -L "$snapshot" || ! -f "$snapshot" ]]; then continue; fi
+    recorded_id=$(cat -- "$snapshot") || return 1
+    if [ "$recorded_id" != "$id" ]; then continue; fi
+    docker container rm "$id" || return 1
+  done <<<"$containers"
+}
+
+cleanup_images() {
+  local images repository tag ref
+  images=$(docker image ls --format '{{.Repository}} {{.Tag}}') || return 1
+  while read -r repository tag; do
+    ref="$repository:$tag"
+    if [ "$ref" = "$EXPECTED_IMAGE" ] || [ "$ref" = "$ROLLBACK_TAG" ]; then continue; fi
+    if { [ "$repository" = "$BACKEND_IMAGE_REPO" ] && [[ "$tag" =~ ^$COMMIT_TAG_PATTERN$ ]]; } ||
+        { [ "$repository" = "$ROLLBACK_IMAGE_REPO" ] && [[ "$tag" =~ ^$COMMIT_TAG_PATTERN-[0-9a-f]{12}$ ]]; }; then
+      docker image rm --no-prune "$ref" || return 1
+    fi
+  done <<<"$images"
+}
+
+cleanup_records() {
+  local records path kept=1
+  records=$(find .deploy -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | LC_ALL=C sort -nr) || return 1
+  while read -r _ path; do
+    if [ "$path" = "$RECORD" ] || [[ ! "$path" =~ ^\.deploy/$RECORD_NAME_PATTERN$ ]]; then continue; fi
+    if [ "$kept" -lt "$RECORD_LIMIT" ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    printf 'Removing deployment record %s\n' "$path"
+    rm -r -- "$path" || return 1
+  done <<<"$records"
+}
+
+cleanup_deployment() {
+  cleanup_containers && cleanup_images && cleanup_records
+}
+
 finish() {
   local exit_code=$? result=$FAILURE_RESULT
   trap - EXIT
@@ -138,7 +192,7 @@ if [ -n "$OLD_ID" ]; then
     *) exit 1 ;;
   esac
   printf '%s\n' "$OLD_RESTART_POLICY" >"$RECORD/previous-restart-policy"
-  ROLLBACK_TAG="ufo-backend-rollback:${IMAGE_TAG}-${OLD_ID:0:12}"
+  ROLLBACK_TAG="$ROLLBACK_IMAGE_REPO:${IMAGE_TAG}-${OLD_ID:0:12}"
   docker image tag "$OLD_IMAGE_ID" "$ROLLBACK_TAG"
   printf '%s\n' "$ROLLBACK_TAG" >"$RECORD/previous-image-tag"
 fi
@@ -166,6 +220,6 @@ wait_ready "$NEW_ID"
 printf 'DEPLOY_SUCCEEDED\n' >"$RECORD/result"
 DEPLOYED=true
 echo "DEPLOY_SUCCEEDED record=$RECORD"
-if ! docker image prune -f >"$RECORD/prune.log" 2>&1; then
-  echo "이미지 정리에 실패했습니다. 배포는 유지합니다. record=$RECORD"
+if ! cleanup_deployment >"$RECORD/cleanup.log" 2>&1; then
+  echo "CLEANUP_FAILED record=$RECORD"
 fi
