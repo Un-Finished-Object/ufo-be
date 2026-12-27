@@ -206,17 +206,24 @@ class ObservabilityHttpTest {
     @DisplayName("관리 포트에서 HTTP 요청과 JVM, HikariCP 지표를 Prometheus 형식으로 읽을 수 있다")
     void scrapesPrometheusMetrics(@Autowired HikariDataSource pool) throws Exception {
         int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
-        assertThat(get(port, "/v1/patterns?query=private-search", "private-request-id", null).statusCode())
+        assertThat(get(port, "/v1/patterns/search?query=private-search", "private-request-id", null).statusCode())
                 .isEqualTo(200);
         try (var connection = pool.getConnection()) {
             var response = get(managementPort, "/actuator/prometheus", null, null);
             assertThat(response.statusCode()).isEqualTo(200);
             assertThat(response.headers().firstValue("Content-Type").orElseThrow()).startsWith("text/plain");
             assertThat(response.body())
-                    .contains("jvm_memory_used_bytes", "jvm_threads_live_threads")
-                    .containsPattern("http_server_requests_seconds_count\\{[^}]*uri=\"/v1/patterns\"")
-                    .containsPattern("hikaricp_connections_active\\{[^}]*} 1(\\.0)?\\b")
+                    .containsPattern("(?m)^jvm_memory_used_bytes\\{")
+                    .containsPattern("(?m)^jvm_threads_live_threads(\\{| )")
+                    .containsPattern("(?m)^hikaricp_connections_active\\{[^}]*} 1(\\.0)?$")
                     .doesNotContain("private-search", "private-request-id");
+            var searches = response.body().lines()
+                    .filter(line -> line.startsWith("http_server_requests_seconds_count{"))
+                    .filter(line -> line.contains("uri=\"/v1/patterns/search\""))
+                    .toList();
+            assertThat(searches).singleElement().asString()
+                    .contains("method=\"GET\"", "status=\"200\"")
+                    .containsPattern("} 1(\\.0)?$");
         }
     }
 
@@ -326,7 +333,7 @@ class ObservabilityHttpTest {
     @RestController
     static class PublicController {
 
-        @GetMapping("/v1/patterns")
+        @GetMapping({"/v1/patterns", "/v1/patterns/search"})
         String patterns() {
             return "[]";
         }
