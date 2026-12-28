@@ -10,6 +10,7 @@ services:
     environment:
       TZ: Asia/Seoul
       MANAGEMENT_SERVER_PORT: 8081
+      UFO_METRICS_TRUSTED_PROXY: ${UFO_METRICS_TRUSTED_PROXY:-}
       MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
       SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-dev}
       DB_URL: jdbc:mysql://mysql-db:3306/${MYSQL_DATABASE:-ufo}?serverTimezone=Asia/Seoul&characterEncoding=UTF-8

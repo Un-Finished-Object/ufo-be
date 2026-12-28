@@ -1,5 +1,6 @@
 package com.ufo.ufo.global.exception;
 
+import com.ufo.ufo.global.observability.ApiHttpMetrics;
 import com.ufo.ufo.global.observability.ErrorLogSupport;
 import com.ufo.ufo.global.response.ApiResponse;
 import jakarta.servlet.http.HttpServletRequest;
@@ -22,6 +23,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ApiResponse<Void>> handleApiException(ApiException e, HttpServletRequest request) {
+        ApiHttpMetrics.recordFailure(request, e);
         if (e.getStatus().is5xxServerError()) {
             ErrorLogSupport.httpFailure(log, request, e);
         }
