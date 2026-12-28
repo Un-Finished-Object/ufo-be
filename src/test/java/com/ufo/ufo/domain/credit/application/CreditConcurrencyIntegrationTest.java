@@ -41,6 +41,7 @@ import com.ufo.ufo.domain.user.application.UserService;
 import com.ufo.ufo.domain.user.dao.UserRepository;
 import com.ufo.ufo.domain.user.domain.User;
 import com.ufo.ufo.domain.user.dto.request.UpdateMyInfoRequest;
+import com.ufo.ufo.global.observability.ApiHttpMetrics;
 import com.ufo.ufo.global.security.jwt.JwtTokenProvider;
 import com.ufo.ufo.global.security.types.Provider;
 import com.ufo.ufo.global.security.types.Role;
@@ -48,6 +49,8 @@ import com.ufo.ufo.support.fixture.PatternFixture;
 import com.ufo.ufo.support.database.DatabaseTestApplication;
 import com.ufo.ufo.support.database.JpaAuditingTestConfig;
 import com.ufo.ufo.support.database.TestDatabaseConfig;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.observation.ObservationHandler;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -71,7 +74,10 @@ import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabas
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.server.observation.ServerRequestObservationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.annotation.DirtiesContext;
@@ -81,6 +87,8 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 @Tag("integration")
 @Timeout(45)
@@ -127,6 +135,47 @@ class CreditConcurrencyIntegrationTest {
     private PlatformTransactionManager transactionManager;
     @Autowired
     private JdbcTemplate jdbc;
+
+    @Test
+    @DisplayName("구매 롤백과 동일 요청 재시도 후 성공 지표가 실제 거래 건수와 일치한다")
+    void recordsOnlyCommittedPurchases(@Autowired SimpleMeterRegistry registry,
+            @Autowired ObservationHandler<ServerRequestObservationContext> handler) {
+        User user = createUser(10, Role.ROLE_USER);
+        Pattern pattern = patternRepository.save(PatternFixture.createPattern());
+        Runnable buy = () -> purchase(user, pattern, "yarn");
+        observePurchase(handler, 500, () -> new TransactionTemplate(transactionManager)
+                .executeWithoutResult(status -> {
+                    buy.run();
+                    status.setRollbackOnly();
+                }));
+        assertWallet(user, 10, 0, 0);
+        observePurchase(handler, 200, buy);
+        observePurchase(handler, 200, buy);
+        assertWallet(user, 0, -10, 1);
+        for (String operation : List.of("purchase", "credit_spend")) {
+            assertThat(registry.get("ufo.operation").tags("operation", operation, "traffic", "unknown",
+                    "outcome", "success").counter().count()).isEqualTo(userTransactions(user).size());
+            assertThat(registry.get("ufo.operation").tags("operation", operation, "traffic", "unknown",
+                    "outcome", "system_error").counter().count()).isOne();
+        }
+    }
+
+    private void observePurchase(ObservationHandler<ServerRequestObservationContext> handler,
+                                 int status, Runnable action) {
+        var request = new MockHttpServletRequest("POST", "/v1/patterns/1/purchase");
+        var response = new MockHttpServletResponse();
+        var context = new ServerRequestObservationContext(request, response);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        try {
+            handler.onStart(context);
+            context.setPathPattern("/v1/patterns/{patternId}/purchase");
+            action.run();
+            response.setStatus(status);
+            handler.onStop(context);
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
+    }
 
     @Test
     @DisplayName("잔액 10의 서로 다른 동시 구매는 하나만 승인하고 나머지는 잔액 부족으로 거절한다")
@@ -642,12 +691,17 @@ class CreditConcurrencyIntegrationTest {
     }
 
     @TestConfiguration(proxyBeanMethods = false)
-    @Import({UserService.class, CreditService.class, PatternPurchaseService.class,
+    @Import({ApiHttpMetrics.class, UserService.class, CreditService.class, PatternPurchaseService.class,
             ChatRoomParticipationService.class, ChatRoomProvisioningService.class,
             ChatNicknameGenerator.class, AttendanceService.class,
             ReferralService.class, ReferralCodeGenerator.class,
             InterestService.class, AuthService.class, AuthSessionService.class})
     static class TestConfig {
+
+        @Bean
+        SimpleMeterRegistry meterRegistry() {
+            return new SimpleMeterRegistry();
+        }
 
         @Bean
         ImageService imageService() {

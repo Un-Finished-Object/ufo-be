@@ -320,6 +320,20 @@ class ObservabilityHttpTest {
         assertThat(metrics.traffic(request)).isEqualTo("unknown");
     }
 
+    @Test
+    @DisplayName("OAuth 콜백 실패는 로그인 시작 요청과 구분하고 리다이렉트를 성공으로 세지 않는다")
+    void countsOAuthCallbackFailure() throws Exception {
+        int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        var response = get(port, "/v1/auth/oauth/google/callback?code=test&state=test", null, null);
+        assertThat(response.statusCode()).isEqualTo(302);
+        assertThat(response.headers().firstValue("Location").orElseThrow()).endsWith("/login?error");
+        String metrics = get(managementPort, "/actuator/prometheus", null, null).body();
+        assertThat(metrics.lines().filter(line -> line.startsWith("ufo_operation_total{"))
+                .filter(line -> line.contains("operation=\"login\"") && line.contains("provider=\"google\""))
+                .filter(line -> line.matches(".*} 1(\\.0)?")).toList())
+                .singleElement().asString().contains("outcome=\"validation_error\"", "traffic=\"unknown\"");
+    }
+
     private int classifiedGet(String path, String traffic) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .header("X-UFO-Traffic", traffic)
