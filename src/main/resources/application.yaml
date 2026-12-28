@@ -13,6 +13,10 @@ server:
   forward-headers-strategy: framework
 
 management:
+  metrics:
+    distribution:
+      slo:
+        http.server.requests: 10ms,50ms,100ms,250ms,500ms,1s,2s,5s,10s
   server:
     port: ${MANAGEMENT_SERVER_PORT:8081}
     address: ${MANAGEMENT_SERVER_ADDRESS:127.0.0.1}

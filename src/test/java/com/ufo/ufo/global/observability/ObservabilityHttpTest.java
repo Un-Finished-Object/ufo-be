@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import com.ufo.ufo.domain.auth.application.AuthSessionService;
+import com.ufo.ufo.domain.credit.exception.InsufficientCreditException;
+import com.ufo.ufo.domain.image.exception.ImageStorageUnavailableException;
 import com.ufo.ufo.global.config.JacksonConfig;
 import com.ufo.ufo.global.config.WebMvcConfig;
 import com.ufo.ufo.global.exception.GlobalExceptionHandler;
@@ -50,6 +52,8 @@ import org.springframework.context.annotation.Import;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
 import org.springframework.security.web.SecurityFilterChain;
@@ -57,6 +61,7 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -66,6 +71,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
                 "spring.jwt.access-token-expire=60000",
                 "spring.jwt.refresh-token-expire=120000",
                 "management.server.port=0",
+                "ufo.metrics.trusted-proxy=127.0.0.1",
                 "management.endpoint.health.group.readiness.include=readinessState"
         })
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -222,7 +228,8 @@ class ObservabilityHttpTest {
                     .filter(line -> line.contains("uri=\"/v1/patterns/search\""))
                     .toList();
             assertThat(searches).singleElement().asString()
-                    .contains("method=\"GET\"", "status=\"200\"")
+                    .contains("method=\"GET\"", "status=\"200\"", "traffic=\"unknown\"")
+                    .doesNotContain("error=", "exception=", "outcome=")
                     .containsPattern("} 1(\\.0)?$");
         }
     }
@@ -249,6 +256,78 @@ class ObservabilityHttpTest {
         }
     }
 
+    @Test
+    @DisplayName("사용자 요청의 처리 결과를 한 번씩 세고 점검 요청과 분리한다")
+    void separatesApiOutcomesAndProbes() throws Exception {
+        int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        String before = get(managementPort, "/actuator/prometheus", null, null).body();
+        assertThat(before.lines().filter(line -> line.startsWith("ufo_api_requests_total{")
+                && line.contains("traffic=\"user\"")).toList())
+                .hasSize(5).allMatch(line -> line.matches(".*} 0(\\.0)?"));
+        int[] statuses = {200, 400, 400, 500, 503};
+        for (int index = 0; index < statuses.length; index++) {
+            assertThat(classifiedGet("/v1/patterns/" + (index + 1), "user")).isEqualTo(statuses[index]);
+        }
+        assertThat(classifiedGet("/v1/patterns", "probe")).isEqualTo(200);
+        assertThat(classifiedGet("/v1/patterns", "invalid-traffic")).isEqualTo(200);
+        String metrics = get(managementPort, "/actuator/prometheus", null, null).body();
+        for (String outcome : new String[] {"success", "business_rejected", "validation_error",
+                "system_error", "external_error"}) {
+            assertThat(metrics).containsPattern("(?m)^ufo_api_requests_total\\{outcome=\"" + outcome
+                    + "\",traffic=\"user\"} 1(\\.0)?$");
+        }
+        assertThat(metrics)
+                .containsPattern("(?m)^ufo_api_requests_total\\{outcome=\"success\",traffic=\"probe\"} 1(\\.0)?$")
+                .containsPattern("(?m)^ufo_api_requests_total\\{outcome=\"success\",traffic=\"unknown\"}")
+                .containsPattern("(?m)^http_server_requests_seconds_bucket\\{[^\\n]*traffic=\"user\""
+                        + "[^\\n]*uri=\"/v1/patterns/\\{patternId}\"")
+                .doesNotContain("invalid-traffic", "/v1/patterns/1\"");
+    }
+
+    @Test
+    @DisplayName("인증 DB 장애로 거부된 요청만 내부 오류로 집계한다")
+    void countsAuthenticationDatabaseFailure() throws Exception {
+        Mockito.when(authSessionService.authenticateAccessToken("db-error"))
+                .thenThrow(new DataAccessResourceFailureException("test"));
+        int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        double before = unknownSystemErrors(managementPort);
+        assertThat(get(port, "/v1/users/me", null, "db-error").statusCode()).isEqualTo(401);
+        assertThat(get(port, "/v1/patterns", null, "db-error").statusCode()).isEqualTo(200);
+        assertThat(unknownSystemErrors(managementPort)).isEqualTo(before + 1);
+    }
+
+    private double unknownSystemErrors(int managementPort) throws Exception {
+        String prefix = "ufo_api_requests_total{outcome=\"system_error\",traffic=\"unknown\"} ";
+        return get(managementPort, "/actuator/prometheus", null, null).body().lines()
+                .filter(line -> line.startsWith(prefix))
+                .mapToDouble(line -> Double.parseDouble(line.substring(prefix.length())))
+                .findFirst().orElse(0);
+    }
+
+    @Test
+    @DisplayName("분류 헤더는 지정된 프록시가 하나만 전달한 경우에 신뢰한다")
+    void ignoresUntrustedOrAmbiguousHeaders() {
+        var metrics = new ApiHttpMetrics("192.0.2.1");
+        var request = new MockHttpServletRequest();
+        request.setRemoteAddr("192.0.2.2");
+        request.addHeader("X-Forwarded-For", "192.0.2.1");
+        request.addHeader("X-UFO-Traffic", "probe");
+        assertThat(metrics.traffic(request)).isEqualTo("unknown");
+        request.setRemoteAddr("192.0.2.1");
+        assertThat(new ApiHttpMetrics("").traffic(request)).isEqualTo("unknown");
+        assertThat(metrics.traffic(request)).isEqualTo("probe");
+        request.addHeader("X-UFO-Traffic", "user");
+        assertThat(metrics.traffic(request)).isEqualTo("unknown");
+    }
+
+    private int classifiedGet(String path, String traffic) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .header("X-UFO-Traffic", traffic)
+                .header("X-Forwarded-For", "192.0.2.1")
+                .GET().build();
+        return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    }
+
     private HttpResponse<String> get(int targetPort, String path, String requestId, String token) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + targetPort + path)).GET();
         if (requestId != null) {
@@ -265,7 +344,7 @@ class ObservabilityHttpTest {
             DataJpaRepositoriesAutoConfiguration.class})
     @Import({SecurityConfig.class, RestSecurityExceptionHandler.class, JacksonConfig.class,
             WebMvcConfig.class, GlobalExceptionHandler.class, RequestIdFilter.class,
-            ManagementSecurityConfig.class, PublicController.class})
+            ManagementSecurityConfig.class, ApiHttpMetrics.class, PublicController.class})
     static class TestApplication {
 
         @Bean
@@ -332,6 +411,17 @@ class ObservabilityHttpTest {
 
     @RestController
     static class PublicController {
+
+        @GetMapping("/v1/patterns/{patternId}")
+        String pattern(@PathVariable long patternId) {
+            return switch ((int) patternId) {
+                case 2 -> throw new InsufficientCreditException();
+                case 3 -> throw new IllegalArgumentException();
+                case 4 -> throw new IllegalStateException();
+                case 5 -> throw new ImageStorageUnavailableException(new IOException());
+                default -> "ok";
+            };
+        }
 
         @GetMapping({"/v1/patterns", "/v1/patterns/search"})
         String patterns() {

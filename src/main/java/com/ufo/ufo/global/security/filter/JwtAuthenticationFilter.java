@@ -2,6 +2,7 @@ package com.ufo.ufo.global.security.filter;
 
 import com.ufo.ufo.domain.auth.application.AuthSessionService;
 import com.ufo.ufo.global.exception.InvalidAccessTokenException;
+import com.ufo.ufo.global.observability.ApiHttpMetrics;
 import com.ufo.ufo.global.security.jwt.JwtTokenProvider;
 import io.jsonwebtoken.JwtException;
 import jakarta.servlet.FilterChain;
@@ -33,6 +34,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             } catch (JwtException | IllegalArgumentException | InvalidAccessTokenException
                      | DataAccessException exception) {
                 SecurityContextHolder.clearContext();
+                if (exception instanceof DataAccessException) {
+                    ApiHttpMetrics.recordAuthenticationDatabaseFailure(request);
+                }
             }
         }
         filterChain.doFilter(request, response);
