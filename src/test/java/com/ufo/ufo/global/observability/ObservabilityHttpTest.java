@@ -17,6 +17,7 @@ import com.ufo.ufo.global.security.oauth.CustomOAuth2UserService;
 import com.ufo.ufo.global.security.oauth.CustomOidcUserService;
 import com.ufo.ufo.global.security.resolver.LoginUserArgumentResolver;
 import com.ufo.ufo.support.logging.LogCapture;
+import com.zaxxer.hikari.HikariDataSource;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -38,6 +39,7 @@ import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.data.jpa.autoconfigure.DataJpaRepositoriesAutoConfiguration;
 import org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration;
 import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -67,7 +69,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
                 "management.endpoint.health.group.readiness.include=readinessState"
         })
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@DisplayName("요청 식별자와 상태 확인 HTTP 테스트")
+@DisplayName("요청 식별자와 관리 엔드포인트 HTTP 테스트")
 class ObservabilityHttpTest {
 
     @LocalServerPort
@@ -186,7 +188,7 @@ class ObservabilityHttpTest {
 
     @Test
     @DisplayName("상태 확인은 관리 포트에서만 허용하고 내부 상세 정보를 숨겨야 한다")
-    void exposesOnlyHealthOnManagementPort() throws Exception {
+    void exposesHealthOnlyOnManagementPort() throws Exception {
         Mockito.when(authSessionService.authenticateAccessToken(ArgumentMatchers.anyString()))
                 .thenAnswer(call -> tokenProvider.getAuthentication(call.getArgument(0)));
         int managementPort = environment.getProperty("local.management.port", Integer.class, port);
@@ -198,7 +200,53 @@ class ObservabilityHttpTest {
             var mainResponse = get(port, path, null, tokenProvider.createAccessToken("user@example.com", "ROLE_USER"));
             assertThat(mainResponse.statusCode()).isIn(403, 404);
         }
-        assertThat(get(managementPort, "/actuator/env", null, null).statusCode()).isIn(401, 403, 404);
+    }
+
+    @Test
+    @DisplayName("관리 포트에서 HTTP 요청과 JVM, HikariCP 지표를 Prometheus 형식으로 읽을 수 있다")
+    void scrapesPrometheusMetrics(@Autowired HikariDataSource pool) throws Exception {
+        int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        assertThat(get(port, "/v1/patterns/search?query=private-search", "private-request-id", null).statusCode())
+                .isEqualTo(200);
+        try (var connection = pool.getConnection()) {
+            var response = get(managementPort, "/actuator/prometheus", null, null);
+            assertThat(response.statusCode()).isEqualTo(200);
+            assertThat(response.headers().firstValue("Content-Type").orElseThrow()).startsWith("text/plain");
+            assertThat(response.body())
+                    .containsPattern("(?m)^jvm_memory_used_bytes\\{")
+                    .containsPattern("(?m)^jvm_threads_live_threads(\\{| )")
+                    .containsPattern("(?m)^hikaricp_connections_active\\{[^}]*} 1(\\.0)?$")
+                    .doesNotContain("private-search", "private-request-id");
+            var searches = response.body().lines()
+                    .filter(line -> line.startsWith("http_server_requests_seconds_count{"))
+                    .filter(line -> line.contains("uri=\"/v1/patterns/search\""))
+                    .toList();
+            assertThat(searches).singleElement().asString()
+                    .contains("method=\"GET\"", "status=\"200\"")
+                    .containsPattern("} 1(\\.0)?$");
+        }
+    }
+
+    @Test
+    @DisplayName("API 포트에서는 로그인한 사용자도 지표를 조회할 수 없다")
+    void deniesPrometheusOnApplicationPort() throws Exception {
+        Mockito.when(authSessionService.authenticateAccessToken(ArgumentMatchers.anyString()))
+                .thenAnswer(call -> tokenProvider.getAuthentication(call.getArgument(0)));
+        String token = tokenProvider.createAccessToken("user@example.com", "ROLE_USER");
+        assertThat(get(port, "/actuator/prometheus", null, null).statusCode()).isIn(401, 403, 404);
+        assertThat(get(port, "/actuator/prometheus", null, token).statusCode()).isIn(403, 404);
+    }
+
+    @Test
+    @DisplayName("관리 포트에서 지표 쓰기와 다른 관리 엔드포인트 조회를 차단한다")
+    void restrictsManagementEndpoints() throws Exception {
+        int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + managementPort + "/actuator/prometheus"))
+                .POST(HttpRequest.BodyPublishers.noBody()).build();
+        assertThat(client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isIn(403, 405);
+        for (String path : new String[] {"/actuator", "/actuator/env", "/actuator/metrics"}) {
+            assertThat(get(managementPort, path, null, null).statusCode()).isIn(401, 403, 404);
+        }
     }
 
     private HttpResponse<String> get(int targetPort, String path, String requestId, String token) throws Exception {
@@ -213,11 +261,20 @@ class ObservabilityHttpTest {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @EnableAutoConfiguration(exclude = {DataSourceAutoConfiguration.class, HibernateJpaAutoConfiguration.class})
+    @EnableAutoConfiguration(exclude = {DataSourceAutoConfiguration.class, HibernateJpaAutoConfiguration.class,
+            DataJpaRepositoriesAutoConfiguration.class})
     @Import({SecurityConfig.class, RestSecurityExceptionHandler.class, JacksonConfig.class,
             WebMvcConfig.class, GlobalExceptionHandler.class, RequestIdFilter.class,
             ManagementSecurityConfig.class, PublicController.class})
     static class TestApplication {
+
+        @Bean
+        HikariDataSource dataSource() {
+            var pool = new HikariDataSource();
+            pool.setJdbcUrl("jdbc:h2:mem:observability");
+            pool.setMaximumPoolSize(2);
+            return pool;
+        }
 
         @Bean
         @Order(Ordered.HIGHEST_PRECEDENCE + 1)
@@ -276,7 +333,7 @@ class ObservabilityHttpTest {
     @RestController
     static class PublicController {
 
-        @GetMapping("/v1/patterns")
+        @GetMapping({"/v1/patterns", "/v1/patterns/search"})
         String patterns() {
             return "[]";
         }

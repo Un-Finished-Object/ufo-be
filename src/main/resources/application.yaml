@@ -21,13 +21,15 @@ management:
       default: none
     web:
       exposure:
-        include: health
+        include: health,prometheus
       discovery:
         enabled: false
     jmx:
       exposure:
         exclude: "*"
   endpoint:
+    prometheus:
+      access: read-only
     health:
       access: read-only
       show-details: never

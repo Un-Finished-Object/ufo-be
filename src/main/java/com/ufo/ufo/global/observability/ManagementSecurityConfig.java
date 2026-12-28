@@ -24,7 +24,8 @@ public class ManagementSecurityConfig {
                 .formLogin(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable)
                 .authorizeHttpRequests(requests -> requests
-                        .requestMatchers(EndpointRequest.to("health")).access((authentication, context) -> {
+                        .requestMatchers(EndpointRequest.to("health", "prometheus"))
+                        .access((authentication, context) -> {
                             int managementPort = environment.getProperty("local.management.port", Integer.class, -1);
                             int applicationPort = environment.getProperty("local.server.port", Integer.class, -1);
                             return new AuthorizationDecision(managementPort != applicationPort
