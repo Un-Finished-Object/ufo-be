@@ -18,6 +18,7 @@ import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletRequestWrapper;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Enumeration;
+import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -29,6 +30,7 @@ import org.springframework.http.server.observation.ServerRequestObservationConve
 public class ApiHttpMetrics {
 
     private static final String OUTCOME = ApiHttpMetrics.class.getName() + ".outcome";
+    private static final String AUTH_DB_FAILURE = ApiHttpMetrics.class.getName() + ".authDbFailure";
     private static final String HTTP_TIMER = "http.server.requests";
     private final String trustedProxy;
 
@@ -72,6 +74,13 @@ public class ApiHttpMetrics {
 
     @Bean
     ObservationHandler<ServerRequestObservationContext> apiRequestCounter(MeterRegistry registry) {
+        // 첫 오류가 발생하기 전에도 증가량의 기준이 되는 0 표본을 수집한다.
+        for (String traffic : List.of("user", "probe", "unknown")) {
+            for (String outcome : List.of("success", "business_rejected", "validation_error",
+                    "system_error", "external_error")) {
+                registry.counter("ufo.api.requests", "traffic", traffic, "outcome", outcome);
+            }
+        }
         return new ObservationHandler<>() {
             @Override
             public boolean supportsContext(Observation.Context context) {
@@ -114,6 +123,10 @@ public class ApiHttpMetrics {
         };
     }
 
+    public static void recordAuthenticationDatabaseFailure(HttpServletRequest request) {
+        request.setAttribute(AUTH_DB_FAILURE, true);
+    }
+
     public static void recordFailure(HttpServletRequest request, ApiException error) {
         if (error instanceof ImageStorageUnavailableException) {
             request.setAttribute(OUTCOME, "external_error");
@@ -129,6 +142,10 @@ public class ApiHttpMetrics {
         }
         int status = context.getResponse().getStatus();
         if (status >= 500 || context.getError() != null) {
+            return "system_error";
+        }
+        if ((status == 401 || status == 403)
+                && Boolean.TRUE.equals(context.getCarrier().getAttribute(AUTH_DB_FAILURE))) {
             return "system_error";
         }
         if (status == 401 || status == 403 || status == 409) {
