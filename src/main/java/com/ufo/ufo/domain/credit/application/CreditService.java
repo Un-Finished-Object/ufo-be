@@ -15,6 +15,7 @@ import com.ufo.ufo.domain.credit.dto.response.CreditWalletResponse;
 import com.ufo.ufo.domain.credit.policy.CreditPolicy;
 import com.ufo.ufo.domain.user.application.UserService;
 import com.ufo.ufo.domain.user.domain.User;
+import com.ufo.ufo.global.observability.CreditMetrics;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -66,6 +67,7 @@ public class CreditService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean purchaseUnlock(User user, Long patternId, UnlockType unlockType) {
+        CreditMetrics.SPEND.attempted();
         User loginUser = userService.getUserByIdForUpdate(user.getId());
         if (unlockRepository.findByUser_IdAndPatternIdAndType(loginUser.getId(), patternId, unlockType)
                 .isPresent()) {
@@ -88,6 +90,8 @@ public class CreditService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public void addCredits(User user, int amount, CreditTransactionType type) {
+        CreditMetrics operation = amount > 0 ? CreditMetrics.EARN : CreditMetrics.SPEND;
+        operation.attempted();
         User loginUser = userService.getUserByIdForUpdate(user.getId());
         int appliedAmount = resolveAppliedAmount(loginUser, amount, type);
         if (appliedAmount == 0) {
@@ -95,6 +99,7 @@ public class CreditService {
         }
         loginUser.addCredits(appliedAmount);
         saveTransaction(loginUser, appliedAmount, type);
+        operation.saved();
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

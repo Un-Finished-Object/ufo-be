@@ -1,6 +1,7 @@
 package com.ufo.ufo.global.security.config;
 
 import com.ufo.ufo.domain.auth.application.AuthSessionService;
+import com.ufo.ufo.global.observability.ApiHttpMetrics;
 import com.ufo.ufo.global.security.filter.JwtAuthenticationFilter;
 import com.ufo.ufo.global.security.handler.OAuth2SuccessHandler;
 import com.ufo.ufo.global.security.handler.RestSecurityExceptionHandler;
@@ -18,6 +19,7 @@ import org.springframework.security.config.annotation.web.configuration.EnableWe
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.SimpleUrlAuthenticationFailureHandler;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.util.matcher.RegexRequestMatcher;
 
@@ -36,6 +38,7 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        var loginFailure = new SimpleUrlAuthenticationFailureHandler("/login?error");
         return http
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(Customizer.withDefaults())
@@ -65,7 +68,11 @@ public class SecurityConfig {
                         .userInfoEndpoint(userInfo -> userInfo
                                 .userService(customOAuth2UserService)
                                 .oidcUserService(customOidcUserService))
-                        .successHandler(oAuth2SuccessHandler))
+                        .successHandler(oAuth2SuccessHandler)
+                        .failureHandler((request, response, failure) -> {
+                            ApiHttpMetrics.recordLoginFailure(request, failure);
+                            loginFailure.onAuthenticationFailure(request, response, failure);
+                        }))
                 .addFilterBefore(new JwtAuthenticationFilter(jwtTokenProvider, authSessionService),
                         UsernamePasswordAuthenticationFilter.class)
                 .build();
