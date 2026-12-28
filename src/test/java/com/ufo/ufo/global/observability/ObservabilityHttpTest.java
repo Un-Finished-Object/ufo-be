@@ -52,6 +52,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.oauth2.client.registration.ClientRegistrationRepository;
@@ -259,6 +260,10 @@ class ObservabilityHttpTest {
     @DisplayName("사용자 요청의 처리 결과를 한 번씩 세고 점검 요청과 분리한다")
     void separatesApiOutcomesAndProbes() throws Exception {
         int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        String before = get(managementPort, "/actuator/prometheus", null, null).body();
+        assertThat(before.lines().filter(line -> line.startsWith("ufo_api_requests_total{")
+                && line.contains("traffic=\"user\"")).toList())
+                .hasSize(5).allMatch(line -> line.matches(".*} 0(\\.0)?"));
         int[] statuses = {200, 400, 400, 500, 503};
         for (int index = 0; index < statuses.length; index++) {
             assertThat(classifiedGet("/v1/patterns/" + (index + 1), "user")).isEqualTo(statuses[index]);
@@ -277,6 +282,26 @@ class ObservabilityHttpTest {
                 .containsPattern("(?m)^http_server_requests_seconds_bucket\\{[^\\n]*traffic=\"user\""
                         + "[^\\n]*uri=\"/v1/patterns/\\{patternId}\"")
                 .doesNotContain("invalid-traffic", "/v1/patterns/1\"");
+    }
+
+    @Test
+    @DisplayName("인증 DB 장애로 거부된 요청만 내부 오류로 집계한다")
+    void countsAuthenticationDatabaseFailure() throws Exception {
+        Mockito.when(authSessionService.authenticateAccessToken("db-error"))
+                .thenThrow(new DataAccessResourceFailureException("test"));
+        int managementPort = environment.getRequiredProperty("local.management.port", Integer.class);
+        double before = unknownSystemErrors(managementPort);
+        assertThat(get(port, "/v1/users/me", null, "db-error").statusCode()).isEqualTo(401);
+        assertThat(get(port, "/v1/patterns", null, "db-error").statusCode()).isEqualTo(200);
+        assertThat(unknownSystemErrors(managementPort)).isEqualTo(before + 1);
+    }
+
+    private double unknownSystemErrors(int managementPort) throws Exception {
+        String prefix = "ufo_api_requests_total{outcome=\"system_error\",traffic=\"unknown\"} ";
+        return get(managementPort, "/actuator/prometheus", null, null).body().lines()
+                .filter(line -> line.startsWith(prefix))
+                .mapToDouble(line -> Double.parseDouble(line.substring(prefix.length())))
+                .findFirst().orElse(0);
     }
 
     @Test
