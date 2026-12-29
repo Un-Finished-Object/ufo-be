@@ -20,6 +20,7 @@ import com.ufo.ufo.global.security.oauth.CustomOidcUserService;
 import com.ufo.ufo.global.security.resolver.LoginUserArgumentResolver;
 import com.ufo.ufo.support.logging.LogCapture;
 import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -294,6 +295,36 @@ class ObservabilityHttpTest {
         assertThat(get(port, "/v1/users/me", null, "db-error").statusCode()).isEqualTo(401);
         assertThat(get(port, "/v1/patterns", null, "db-error").statusCode()).isEqualTo(200);
         assertThat(unknownSystemErrors(managementPort)).isEqualTo(before + 1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "POST, /v1/patterns/42/purchase, purchase",
+            "GET, /v1/yarns/alternatives/42, alternative_yarn"
+    })
+    @DisplayName("MVC 진입 전 인증 DB 오류와 미인증 거절도 기능별 결과와 처리 시간에 반영한다")
+    void countsRejectedOperations(String method, String path, String operation,
+                                  @Autowired MeterRegistry registry) throws Exception {
+        Mockito.when(authSessionService.authenticateAccessToken("db-error"))
+                .thenThrow(new DataAccessResourceFailureException("test"));
+        var counters = registry.get("ufo.operation").tags("operation", operation, "traffic", "unknown");
+        var errors = counters.tag("outcome", "system_error").counter();
+        var rejected = registry.get("ufo.operation").tags("operation", operation, "traffic", "unknown",
+                "outcome", "business_rejected").counter();
+        var timer = registry.get("ufo.operation.duration").tags("operation", operation, "traffic", "unknown").timer();
+        double initialErrors = errors.count();
+        double initialRejected = rejected.count();
+        long initialDurationCount = timer.count();
+
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .method(method, HttpRequest.BodyPublishers.noBody());
+        assertThat(client.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(401);
+        request.header("Authorization", "Bearer db-error");
+        assertThat(client.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(401);
+
+        assertThat(errors.count()).isEqualTo(initialErrors + 1);
+        assertThat(rejected.count()).isEqualTo(initialRejected + 1);
+        assertThat(timer.count()).isEqualTo(initialDurationCount + 2);
     }
 
     private double unknownSystemErrors(int managementPort) throws Exception {

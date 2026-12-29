@@ -63,6 +63,17 @@ class OperationMetricsTest {
     }
 
     @Test
+    @DisplayName("MVC 경로가 없을 때 구매 상태 조회와 유사 경로는 기능 실패에 포함하지 않는다")
+    void ignoresUnrelatedRejectedPaths() {
+        observe("GET", "/v1/patterns/42/purchase", null, 401, () -> {});
+        observe("POST", "/v1/patterns/abc/purchase", null, 401, () -> {});
+        observe("GET", "/v1/yarns/alternatives/42/extra", null, 401, () -> {});
+        observe("GET", "/v1/yarns/alternatives/42", "/v1/other", 401, () -> {});
+        assertThat(count("purchase", "business_rejected")).isZero();
+        assertThat(count("alternative_yarn", "business_rejected")).isZero();
+    }
+
+    @Test
     @DisplayName("구매 요청에서 차감을 커밋한 뒤 재요청과 상태 조회를 중복 집계하지 않는다")
     void countsCommittedPurchaseOnce() {
         var user = UserFixture.createUserWithId(1L);
