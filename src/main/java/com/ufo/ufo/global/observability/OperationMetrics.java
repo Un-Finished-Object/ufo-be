@@ -13,6 +13,8 @@ import org.springframework.http.server.observation.ServerRequestObservationConte
 final class OperationMetrics {
 
     private static final Pattern CALLBACK = Pattern.compile("/v1/auth/oauth/([^/]+)/callback");
+    private static final Pattern PURCHASE = Pattern.compile("/v1/patterns/[0-9]+/purchase");
+    private static final Pattern ALTERNATIVES = Pattern.compile("/v1/yarns/alternatives/[0-9]+");
     private static final List<String> PROVIDERS = List.of("google", "kakao", "naver");
     private static final String START = OperationMetrics.class.getName() + ".start";
     private final MeterRegistry registry;
@@ -46,7 +48,7 @@ final class OperationMetrics {
 
     void finish(ServerRequestObservationContext context, String traffic, String outcome) {
         HttpServletRequest request = context.getCarrier();
-        String route = context.getPathPattern();
+        String route = operationRoute(context);
         String method = request.getMethod();
         if ("POST".equals(method) && "/v1/patterns/{patternId}/purchase".equals(route)) {
             // 이미 해금한 대체 실의 재요청은 HTTP 200이지만 새로운 구매가 아니다.
@@ -70,6 +72,21 @@ final class OperationMetrics {
                 counter(credit.operation(), traffic, "none", outcome).increment();
             }
         }
+    }
+
+    private String operationRoute(ServerRequestObservationContext context) {
+        // Spring Security에서 거부된 요청에는 MVC 경로 템플릿이 없다.
+        if (context.getPathPattern() != null || context.getResponse().getStatus() < 400) {
+            return context.getPathPattern();
+        }
+        String path = context.getCarrier().getServletPath();
+        if (PURCHASE.matcher(path).matches()) {
+            return "/v1/patterns/{patternId}/purchase";
+        }
+        if (ALTERNATIVES.matcher(path).matches()) {
+            return "/v1/yarns/alternatives/{originalYarnSetId}";
+        }
+        return null;
     }
 
     private void timed(ServerRequestObservationContext context, String operation, String traffic, String outcome) {
