@@ -9,6 +9,7 @@ import com.ufo.ufo.domain.credit.dao.CreditTransactionRepository;
 import com.ufo.ufo.domain.credit.dao.UnlockRepository;
 import com.ufo.ufo.domain.credit.domain.Unlock;
 import com.ufo.ufo.domain.credit.domain.UnlockType;
+import com.ufo.ufo.domain.pattern.exception.ChatRoomAlreadyPurchasedException;
 import com.ufo.ufo.domain.user.application.UserService;
 import com.ufo.ufo.support.fixture.UserFixture;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -91,6 +92,22 @@ class OperationMetricsTest {
         assertThat(count("purchase", "success")).isEqualTo(1);
         assertThat(count("credit_spend", "success")).isEqualTo(1);
         assertThat(registry.get("ufo.operation.duration").tag("operation", "purchase").timer().count()).isOne();
+    }
+
+    @Test
+    @DisplayName("이미 구매한 채팅방의 거절은 차감 시도로 집계하지 않는다")
+    void duplicateChatPurchaseDoesNotAttemptSpend() {
+        var user = UserFixture.createUserWithId(1L);
+        when(users.getUserByIdForUpdate(1L)).thenReturn(user);
+        when(unlocks.findByUser_IdAndPatternIdAndType(1L, 2L, UnlockType.CHAT))
+                .thenReturn(java.util.Optional.of(mock(Unlock.class)));
+        observe("POST", "/v1/patterns/2/purchase", "/v1/patterns/{patternId}/purchase", 400, () -> {
+            assertThat(credits.purchaseUnlock(user, 2L, UnlockType.CHAT)).isFalse();
+            var attributes = (ServletRequestAttributes) RequestContextHolder.currentRequestAttributes();
+            ApiHttpMetrics.recordFailure(attributes.getRequest(), new ChatRoomAlreadyPurchasedException());
+        });
+        assertThat(count("purchase", "business_rejected")).isOne();
+        assertThat(count("credit_spend", "business_rejected")).isZero();
     }
 
     @Test

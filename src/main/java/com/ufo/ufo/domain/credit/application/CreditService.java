@@ -67,13 +67,13 @@ public class CreditService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean purchaseUnlock(User user, Long patternId, UnlockType unlockType) {
-        CreditMetrics.SPEND.attempted();
         User loginUser = userService.getUserByIdForUpdate(user.getId());
         if (unlockRepository.findByUser_IdAndPatternIdAndType(loginUser.getId(), patternId, unlockType)
                 .isPresent()) {
             return false;
         }
         int cost = resolveUnlockCost(unlockType);
+        CreditMetrics.SPEND.attempted();
         validateEnoughBalance(loginUser, cost);
         addCredits(loginUser, -cost, resolveTransactionType(unlockType));
         unlockRepository.save(Unlock.builder()
