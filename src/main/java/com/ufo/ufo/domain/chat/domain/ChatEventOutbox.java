@@ -12,6 +12,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -52,7 +53,8 @@ public class ChatEventOutbox extends BaseEntity {
         this.roomId = roomId;
         this.eventType = eventType;
         this.eventJson = eventJson;
-        this.nextAttemptAt = LocalDateTime.now();
+        // 커밋 직후 전송할 시각이 DB의 마이크로초 반올림으로 미래가 되지 않도록 한다.
+        this.nextAttemptAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
     }
 
     public void startAttempt() {
