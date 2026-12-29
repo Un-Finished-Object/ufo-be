@@ -25,6 +25,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.http.server.observation.DefaultServerRequestObservationConvention;
 import org.springframework.http.server.observation.ServerRequestObservationContext;
 import org.springframework.http.server.observation.ServerRequestObservationConvention;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 
 @Configuration(proxyBeanMethods = false)
 public class ApiHttpMetrics {
@@ -74,10 +76,12 @@ public class ApiHttpMetrics {
 
     @Bean
     ObservationHandler<ServerRequestObservationContext> apiRequestCounter(MeterRegistry registry) {
+        var operations = new OperationMetrics(registry);
         // 첫 오류가 발생하기 전에도 증가량의 기준이 되는 0 표본을 수집한다.
+        var outcomes = List.of("success", "business_rejected", "validation_error", "system_error", "external_error");
         for (String traffic : List.of("user", "probe", "unknown")) {
-            for (String outcome : List.of("success", "business_rejected", "validation_error",
-                    "system_error", "external_error")) {
+            operations.initialize(traffic, outcomes);
+            for (String outcome : outcomes) {
                 registry.counter("ufo.api.requests", "traffic", traffic, "outcome", outcome);
             }
         }
@@ -88,11 +92,18 @@ public class ApiHttpMetrics {
             }
 
             @Override
+            public void onStart(ServerRequestObservationContext context) {
+                operations.start(context);
+            }
+
+            @Override
             public void onStop(ServerRequestObservationContext context) {
                 HttpServletRequest request = context.getCarrier();
                 if (isApi(request)) {
-                    registry.counter("ufo.api.requests", "traffic", traffic(request), "outcome", outcome(context))
-                            .increment();
+                    String traffic = traffic(request);
+                    String outcome = outcome(context);
+                    registry.counter("ufo.api.requests", "traffic", traffic, "outcome", outcome).increment();
+                    operations.finish(context, traffic, outcome);
                 }
             }
         };
@@ -125,6 +136,19 @@ public class ApiHttpMetrics {
 
     public static void recordAuthenticationDatabaseFailure(HttpServletRequest request) {
         request.setAttribute(AUTH_DB_FAILURE, true);
+    }
+
+    public static void recordLoginFailure(HttpServletRequest request, AuthenticationException error) {
+        String result = "system_error";
+        if (error instanceof OAuth2AuthenticationException oauth) {
+            result = switch (oauth.getError().getErrorCode()) {
+                case "access_denied" -> "business_rejected";
+                case "invalid_token_response", "invalid_user_info_response", "server_error",
+                        "temporarily_unavailable", "invalid_id_token" -> "external_error";
+                default -> "validation_error";
+            };
+        }
+        request.setAttribute(OUTCOME, result);
     }
 
     public static void recordFailure(HttpServletRequest request, ApiException error) {
