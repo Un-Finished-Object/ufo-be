@@ -203,6 +203,7 @@ abstract class ChatEventOutboxContract {
     @EnumSource(value = ChatEventType.class, names = {"MESSAGE_CREATED", "READ_UPDATED"})
     @DisplayName("전송 실패는 상태를 유지하고 대기 시간이 지난 뒤 같은 스냅샷으로 재시도해야 한다")
     void retriesFailedSnapshotWithoutLeakingMessage(ChatEventType type) {
+        long before = processor.retryCount();
         doThrow(new MessageDeliveryException("private-broker-secret")).doNothing()
                 .when(messagingTemplate).convertAndSend(anyString(), any(Object.class));
 
@@ -217,6 +218,10 @@ abstract class ChatEventOutboxContract {
         assertThat(failed.getAttempts()).isEqualTo(1);
         assertThat(failed.getPublishedAt()).isNull();
         assertThat(failed.getNextAttemptAt()).isAfter(LocalDateTime.now());
+        var pending = repository.pendingSummary();
+        assertThat(pending.getPending()).isOne();
+        assertThat(pending.getOldest()).isEqualTo(failed.getCreatedAt());
+        assertThat(processor.retryCount()).isEqualTo(before);
         assertThat(storedState(type)).isEqualTo(1);
         newRunner().retryPending();
         verify(messagingTemplate).convertAndSend(anyString(), any(Object.class));
@@ -226,6 +231,9 @@ abstract class ChatEventOutboxContract {
 
         ChatEventOutbox delivered = repository.findAll().getFirst();
         assertThat(delivered.getAttempts()).isEqualTo(2);
+        assertThat(processor.retryCount()).isEqualTo(before + 1);
+        assertThat(repository.pendingSummary().getPending()).isZero();
+        assertThat(repository.pendingSummary().getOldest()).isNull();
         assertThat(delivered.getPublishedAt()).isNotNull();
         ArgumentCaptor<Object> sent = ArgumentCaptor.forClass(Object.class);
         verify(messagingTemplate, times(2)).convertAndSend(anyString(), sent.capture());

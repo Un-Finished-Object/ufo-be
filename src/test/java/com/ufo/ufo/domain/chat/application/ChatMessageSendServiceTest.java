@@ -94,7 +94,9 @@ class ChatMessageSendServiceTest {
         when(accessService.resolveRoomStatus(21L, 10L, "temp-1")).thenReturn(Optional.of(status));
         when(chatMessageRepository.save(any(ChatMessage.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        messageSendService.send(principal, new ChatMessageSendRequest(10L, " 안녕하세요 ", "temp-1", false, null));
+        var result = messageSendService.send(principal,
+                new ChatMessageSendRequest(10L, " 안녕하세요 ", "temp-1", false, null));
+        assertThat(result).isEqualTo(ChatMessageSendService.Result.SUCCESS);
 
         ArgumentCaptor<ChatMessage> savedCaptor = ArgumentCaptor.forClass(ChatMessage.class);
         verify(chatMessageRepository).save(savedCaptor.capture());
@@ -117,7 +119,9 @@ class ChatMessageSendServiceTest {
         when(accessService.resolveRoom(10L, "temp-2")).thenReturn(Optional.of(room));
         when(accessService.resolveRoomStatus(21L, 10L, "temp-2")).thenReturn(Optional.of(status));
 
-        messageSendService.send(principal, new ChatMessageSendRequest(10L, "  ", "temp-2", false, null));
+        var result = messageSendService.send(principal,
+                new ChatMessageSendRequest(10L, "  ", "temp-2", false, null));
+        assertThat(result).isEqualTo(ChatMessageSendService.Result.VALIDATION_ERROR);
 
         verify(eventPublisher).sendError(10L, "INVALID_MESSAGE_TEXT", "메시지 내용은 비어 있을 수 없습니다.", "temp-2");
         verifyNoInteractions(chatMessageRepository);

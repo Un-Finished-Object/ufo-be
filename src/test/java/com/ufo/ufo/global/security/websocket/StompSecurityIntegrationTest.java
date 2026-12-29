@@ -1,6 +1,7 @@
 package com.ufo.ufo.global.security.websocket;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.when;
 
 import com.ufo.ufo.domain.auth.application.AuthSessionService;
@@ -180,6 +181,20 @@ class StompSecurityIntegrationTest {
     void tearDown() {
         connections.forEach(connection -> connection.socket.abort());
         httpClient.shutdownNow();
+    }
+
+    @Test
+    @DisplayName("STOMP 연결을 강제로 끊으면 활성 연결이 줄고 비정상 종료가 한 번 증가한다")
+    void countsInterruptedSocket() throws Exception {
+        await().atMost(5, TimeUnit.SECONDS).until(() -> authenticatedSockets.activeConnections() == 0);
+        long before = authenticatedSockets.abnormalDisconnects();
+        StompConnection connection = connect("test@example.com", Role.ROLE_USER);
+        assertThat(authenticatedSockets.activeConnections()).isOne();
+        connection.socket.abort();
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(authenticatedSockets.activeConnections()).isZero();
+            assertThat(authenticatedSockets.abnormalDisconnects()).isEqualTo(before + 1);
+        });
     }
 
     @ParameterizedTest
