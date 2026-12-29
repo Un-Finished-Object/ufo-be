@@ -59,7 +59,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 try {
                     super.afterConnectionClosed(session, status);
                 } finally {
-                    authenticatedSessions.closed(session.getId());
+                    authenticatedSessions.closed(session.getId(), status);
                 }
             }
         });

@@ -6,6 +6,7 @@ import com.ufo.ufo.global.security.jwt.AccessTokenContext;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.messaging.MessageDeliveryException;
@@ -20,6 +21,15 @@ public class AuthenticatedWebSocketSessions {
 
     private final AuthSessionService authSessionService;
     private final Map<String, Connection> connections = new ConcurrentHashMap<>();
+    private final LongAdder abnormalDisconnects = new LongAdder();
+
+    public int activeConnections() {
+        return connections.size();
+    }
+
+    public long abnormalDisconnects() {
+        return abnormalDisconnects.sum();
+    }
 
     public void opened(WebSocketSession socket) {
         connections.put(socket.getId(), new Connection(socket));
@@ -27,6 +37,14 @@ public class AuthenticatedWebSocketSessions {
 
     public void closed(String sessionId) {
         connections.remove(sessionId);
+    }
+
+    public void closed(String sessionId, CloseStatus status) {
+        if (connections.remove(sessionId) != null && status.getCode() != CloseStatus.NORMAL.getCode()
+                && status.getCode() != CloseStatus.GOING_AWAY.getCode()
+                && status.getCode() != CloseStatus.POLICY_VIOLATION.getCode()) {
+            abnormalDisconnects.increment();
+        }
     }
 
     public void authenticate(String sessionId, AccessTokenContext context) {
