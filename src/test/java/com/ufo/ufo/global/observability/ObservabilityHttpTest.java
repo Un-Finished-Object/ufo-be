@@ -1,6 +1,7 @@
 package com.ufo.ufo.global.observability;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
@@ -30,6 +31,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.apache.tomcat.util.http.InvalidParameterException;
 import org.junit.jupiter.api.AfterEach;
@@ -322,9 +324,12 @@ class ObservabilityHttpTest {
         request.header("Authorization", "Bearer db-error");
         assertThat(client.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(401);
 
-        assertThat(errors.count()).isEqualTo(initialErrors + 1);
-        assertThat(rejected.count()).isEqualTo(initialRejected + 1);
-        assertThat(timer.count()).isEqualTo(initialDurationCount + 2);
+        // 401 응답이 클라이언트에 도착한 뒤 서버의 onStop에서 지표가 기록될 수 있다.
+        await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> {
+            assertThat(errors.count()).isEqualTo(initialErrors + 1);
+            assertThat(rejected.count()).isEqualTo(initialRejected + 1);
+            assertThat(timer.count()).isEqualTo(initialDurationCount + 2);
+        });
     }
 
     private double unknownSystemErrors(int managementPort) throws Exception {
