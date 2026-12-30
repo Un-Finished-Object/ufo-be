@@ -30,6 +30,10 @@ public class ChatWebSocketService {
         return messages.get(result).sum();
     }
 
+    public void recordInvalidMessage() {
+        messages.get(ChatMessageSendService.Result.VALIDATION_ERROR).increment();
+    }
+
     public void publishMessage(Principal principal, ChatMessageSendRequest request) {
         try {
             var result = messageSendService.send(principal, request);

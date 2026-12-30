@@ -7,9 +7,12 @@ import com.ufo.ufo.global.observability.ErrorLogSupport;
 import java.security.Principal;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.messaging.Message;
+import org.springframework.messaging.converter.MessageConversionException;
 import org.springframework.messaging.handler.annotation.MessageExceptionHandler;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.stereotype.Controller;
 
 @Controller
@@ -19,7 +22,9 @@ public class ChatWebSocketController {
 
     private final ChatWebSocketService chatWebSocketService;
 
-    @MessageMapping("/chat/message")
+    private static final String MESSAGE_PATH = "/chat/message";
+
+    @MessageMapping(MESSAGE_PATH)
     public void sendMessage(@Payload ChatMessageSendRequest request, Principal principal) {
         invokeService(() -> chatWebSocketService.publishMessage(principal, request));
     }
@@ -30,9 +35,13 @@ public class ChatWebSocketController {
     }
 
     @MessageExceptionHandler(Exception.class)
-    public void handleException(Exception exception) {
+    public void handleException(Exception exception, Message<?> message) {
         if (exception instanceof LoggedChatException) {
             return;
+        }
+        if (exception instanceof MessageConversionException
+                && ("/pub" + MESSAGE_PATH).equals(SimpMessageHeaderAccessor.getDestination(message.getHeaders()))) {
+            chatWebSocketService.recordInvalidMessage();
         }
         log.error("채팅 요청 처리 실패\n{}", ErrorLogSupport.stackTrace(exception));
     }

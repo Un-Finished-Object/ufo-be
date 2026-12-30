@@ -37,7 +37,7 @@ public class ChatMetrics {
         }
     }
 
-    @Scheduled(fixedDelay = 30_000)
+    @Scheduled(fixedDelay = 30_000, scheduler = "chatMetricsScheduler")
     public void refresh() {
         try {
             var pending = repository.pendingSummary();
