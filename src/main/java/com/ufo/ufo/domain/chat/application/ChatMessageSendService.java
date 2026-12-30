@@ -17,26 +17,30 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class ChatMessageSendService {
 
+    public enum Result {
+        SUCCESS, VALIDATION_ERROR, BUSINESS_REJECTED, SYSTEM_ERROR
+    }
+
     private final ChatSocketAccessService accessService;
     private final ChatMessageRepository chatMessageRepository;
     private final ChatSocketEventPublisher eventPublisher;
 
     @Transactional
-    public void send(Principal principal, ChatMessageSendRequest request) {
+    public Result send(Principal principal, ChatMessageSendRequest request) {
         Long roomId = request.roomId();
         if (roomId == null) {
-            return;
+            return Result.VALIDATION_ERROR;
         }
 
         String clientMessageId = request.clientMessageId();
         Optional<User> maybeUser = accessService.resolveUser(principal, roomId, clientMessageId);
         if (maybeUser.isEmpty()) {
-            return;
+            return Result.BUSINESS_REJECTED;
         }
 
         Optional<ChatRoom> maybeRoom = accessService.resolveRoom(roomId, clientMessageId);
         if (maybeRoom.isEmpty()) {
-            return;
+            return Result.BUSINESS_REJECTED;
         }
 
         User sender = maybeUser.get();
@@ -44,22 +48,22 @@ public class ChatMessageSendService {
                 sender.getId(), roomId, clientMessageId
         );
         if (maybeRoomStatus.isEmpty()) {
-            return;
+            return Result.BUSINESS_REJECTED;
         }
 
         String text = normalizeText(request.text());
         if (text == null) {
             eventPublisher.sendError(roomId, "INVALID_MESSAGE_TEXT", "메시지 내용은 비어 있을 수 없습니다.", clientMessageId);
-            return;
+            return Result.VALIDATION_ERROR;
         }
         if (text.codePointCount(0, text.length()) > ChatMessage.MAX_TEXT_LENGTH) {
             eventPublisher.sendError(roomId, "INVALID_MESSAGE_TEXT", "메시지는 1,000자까지 입력할 수 있습니다.", clientMessageId);
-            return;
+            return Result.VALIDATION_ERROR;
         }
 
         Optional<ChatMessage> maybeReplyMessage = resolveReplyMessage(request, roomId, clientMessageId);
         if (request.replyRequested() && maybeReplyMessage.isEmpty()) {
-            return;
+            return Result.VALIDATION_ERROR;
         }
 
         accessService.lockRoom(sender, roomId);
@@ -83,6 +87,7 @@ public class ChatMessageSendService {
                 savedMessage.getCreatedAt()
         );
         eventPublisher.sendMessageCreated(roomId, payload);
+        return Result.SUCCESS;
     }
 
     private Optional<ChatMessage> resolveReplyMessage(

@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -75,13 +77,18 @@ class ChatWebSocketFailureTest {
     void recordsBindingFailureWithoutLeakingPayload(String destination) {
         var sender = mock(ChatMessageSendService.class);
         var reader = mock(ChatReadUpdateService.class);
-        var service = new ChatWebSocketService(sender, reader);
+        var service = spy(new ChatWebSocketService(sender, reader));
 
         try (var handler = new MessageHandler(service);
                 var serviceLogs = new LogCapture(ChatWebSocketService.class);
                 var controllerLogs = new LogCapture(ChatWebSocketController.class);
                 var frameworkLogs = new LogCapture(SimpAnnotationMethodMessageHandler.class)) {
             handler.send(destination, "private-message token-secret email@example.com cookie-secret");
+            if (destination.equals("/pub/chat/message")) {
+                verify(service).recordInvalidMessage();
+            } else {
+                verify(service, never()).recordInvalidMessage();
+            }
             assertThat(serviceLogs.events()).isEmpty();
             assertThat(frameworkLogs.events()).isEmpty();
             assertThat(controllerLogs.events()).hasSize(1).allSatisfy(event -> {

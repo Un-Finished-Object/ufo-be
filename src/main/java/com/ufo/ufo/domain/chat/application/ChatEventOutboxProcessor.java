@@ -8,6 +8,7 @@ import com.ufo.ufo.domain.chat.dto.websocket.response.ChatMessageCreatedPayload;
 import com.ufo.ufo.domain.chat.dto.websocket.response.ChatSocketEvent;
 import com.ufo.ufo.global.observability.ErrorLogSupport;
 import java.time.LocalDateTime;
+import java.util.concurrent.atomic.LongAdder;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
@@ -26,6 +27,11 @@ public class ChatEventOutboxProcessor {
     private final ChatEventCodec codec;
     private final SimpMessagingTemplate messagingTemplate;
     private final ChatMessageRepository messageRepository;
+    private final LongAdder retries = new LongAdder();
+
+    public long retryCount() {
+        return retries.sum();
+    }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, isolation = Isolation.READ_COMMITTED)
     public void processRoom(Long roomId) {
@@ -37,6 +43,9 @@ public class ChatEventOutboxProcessor {
                     .orElse(null);
             if (entry == null || entry.getNextAttemptAt().isAfter(LocalDateTime.now())) {
                 return;
+            }
+            if (entry.getAttempts() > 0) {
+                retries.increment();
             }
             entry.startAttempt();
             try {

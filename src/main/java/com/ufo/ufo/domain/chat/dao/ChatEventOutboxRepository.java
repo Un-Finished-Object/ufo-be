@@ -12,6 +12,18 @@ import org.springframework.data.repository.query.Param;
 
 public interface ChatEventOutboxRepository extends JpaRepository<ChatEventOutbox, Long> {
 
+    interface PendingSummary {
+        long getPending();
+
+        LocalDateTime getOldest();
+    }
+
+    @Query("""
+            select count(e) as pending, min(e.createdAt) as oldest
+            from ChatEventOutbox e where e.publishedAt is null
+            """)
+    PendingSummary pendingSummary();
+
     Optional<ChatEventOutbox> findFirstByRoomIdAndPublishedAtIsNullOrderByIdAsc(Long roomId);
 
     @Query("""
